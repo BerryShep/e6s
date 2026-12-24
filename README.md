@@ -38,5 +38,6 @@ Run a small web server instead. With Python installed, open a terminal in this f
 Then open http://127.0.0.1:8000/?tags=wolf in your browser. Press Ctrl+C in the terminal to stop the server.
 
 Sources:
+	* e621p - Made by SilentDeath1 - https://github.com/SilentDeath1/e621p (e6s is based on it)
 	* RedditP - Made by Ubershmekel http://uberpython.wordpress.com/ - https://github.com/ubershmekel/redditp
 
