@@ -31,10 +31,14 @@ $(function () {
     const IMAGE_TYPES = ['jpg', 'jpeg', 'png', 'gif', 'bmp'];
     const VIDEO_TYPES = ['webm'];
 
-    // Options from the address bar, e.g. index.html?tags=wolf&limit=10
+    // Options from the address bar, e.g. index.html?tags=wolf&page=3&limit=10
     const urlOptions = new URLSearchParams(window.location.search);
     const searchTags = urlOptions.get('tags') || '';
     const batchSize = urlOptions.get('limit') || DEFAULT_LIMIT;
+
+    // The page to start on. Anything that isn't a number from 1 upwards
+    // (missing, empty, 0, text) means page 1.
+    const startPage = Math.max(1, parseInt(urlOptions.get('page'), 10) || 1);
 
     // ---------------------------------------------------------------------
     // 2. State: everything that changes while the slide show runs
@@ -91,9 +95,12 @@ $(function () {
             limit: batchSize
         });
 
-        // From the second batch on, continue where the last one ended:
-        // "b123" means posts before ID 123, "a123" means posts after it.
-        if (cursorId !== null) {
+        if (cursorId === null) {
+            // First batch: start on the page given in the address bar.
+            query.set('page', startPage);
+        } else {
+            // Later batches: continue where the last one ended.
+            // "b123" means posts before ID 123, "a123" means posts after it.
             query.set('page', (newestFirst() ? 'b' : 'a') + cursorId);
         }
         return API_URL + '?' + query;
