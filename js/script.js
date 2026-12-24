@@ -1,1014 +1,393 @@
 /*
-  Author: Yuval Greenfield (http://uberpython.wordpress.com)
-  Modifier to E621P: SilentDeath1 (https://github.com/SilentDeath1/e621p)
+  e6s - a full screen slide show for e621.net
 
-  You can save the HTML file and use it locally btw like so:
-    file:///wherever/index.html?tags=wolf
+  Inspired by e621p (https://github.com/SilentDeath1/e621p)
+  and redditp (https://github.com/ubershmekel/redditp).
 
-  Favicon by Double-J designs http://www.iconfinder.com/icondetails/68600/64/_icon
-  HTML based on http://demo.marcofolio.net/fullscreen_image_slider/
-  Author of slideshow base :      Marco Kuiper (http://www.marcofolio.net/)
+  How the pieces fit together:
+
+    loadPosts()  -> asks e621 for a batch of posts
+    addSlide()   -> puts each usable post into the "slides" list
+    showSlide()  -> displays one slide and restarts the timer
+    nextSlide()  -> picks the next slide (called by timer, keys, buttons, swipes)
+
+  When the last slide is reached, showSlide() calls loadPosts() again.
 */
 
-// TODO: refactor all the globals to use the ep object's namespace.
-var ep = {};
-ep.debug = true;
+// Wait until the page is ready, then run everything inside this function.
+// Keeping the code in here also avoids creating global variables.
+$(function () {
+    'use strict';
 
-// Speed of the animation
-var animationSpeed = 1000;
-var shouldAutoNextSlide = true;
-var timeToNextSlide = 6 * 1000;
-var cookieDays = 300;
+    // ---------------------------------------------------------------------
+    // 1. Configuration
+    // ---------------------------------------------------------------------
 
-// These vars are used for AJAX Url.
-var e621pTags = '';
-var e621pLimit = 10;
-var e621pPageNumber = 1;
-var e621pRating = '';
+    const API_URL = 'https://e621.net/posts.json';
+    const POST_URL = 'https://e621.net/posts/';
+    const FADE_TIME = 1000;          // length of the crossfade, in milliseconds
+    const RETRY_DELAY = 1000;        // pause before fetching again after an unusable batch
+    const DEFAULT_LIMIT = 5;         // posts per batch if the URL has no ?limit=
+    const IMAGE_TYPES = ['jpg', 'jpeg', 'png', 'gif', 'bmp'];
+    const VIDEO_TYPES = ['webm'];
 
-var e621pDescending = true;
-var e621pAfterId = 0;
+    // Options from the address bar, e.g. index.html?tags=wolf&limit=10
+    const urlOptions = new URLSearchParams(window.location.search);
+    const searchTags = urlOptions.get('tags') || '';
+    const batchSize = urlOptions.get('limit') || DEFAULT_LIMIT;
 
-// These variables are used to decide if there is more data from the API.
-var e621pFailedImageNumber = 0;
-var e621pSuccessImageNumber = 0;
+    // ---------------------------------------------------------------------
+    // 2. State: everything that changes while the slide show runs
+    // ---------------------------------------------------------------------
 
-// Variable to store the images we need to set as background
-// which also includes some text and url's.
-ep.photos = [];
+    const slides = [];               // all slides loaded so far
+    let activeIndex = -1;            // position of the visible slide, -1 = none yet
+    let cursorId = null;             // post ID where the next batch continues
+    let isLoading = false;           // true while waiting for e621
+    let isAnimating = false;         // true during a crossfade
+    let slideTimer = null;           // the running auto-next timer
 
-// 0-based index to set which picture to show first
-// init to -1 until the first image is loaded
-var activeIndex = -1;
+    // ---------------------------------------------------------------------
+    // 3. Settings: the controls in the box, remembered between visits
+    // ---------------------------------------------------------------------
 
+    // Small helpers that read the current value straight from the page.
+    const showNsfw = () => $('#nsfw').prop('checked');
+    const newestFirst = () => $('#descending').prop('checked');
+    const autoNext = () => $('#autoNextSlide').prop('checked');
+    const secondsPerSlide = () => parseFloat($('#timeToNextSlide').val());
 
-// IE doesn't have indexOf, wtf...
-if (!Array.indexOf) {
-    Array.prototype.indexOf = function (obj) {
-        for (var i = 0; i < this.length; i++) {
-            if (this[i] == obj) {
+    // Restores a checkbox from the browser's storage and saves it when changed.
+    function rememberCheckbox(id) {
+        const box = $('#' + id);
+        const saved = localStorage.getItem(id);
+        if (saved !== null) {
+            box.prop('checked', saved === 'true');
+        }
+        box.on('change', () => localStorage.setItem(id, box.prop('checked')));
+    }
+
+    // Does the same for a text field.
+    function rememberText(id) {
+        const field = $('#' + id);
+        const saved = localStorage.getItem(id);
+        if (saved !== null) {
+            field.val(saved);
+        }
+        field.on('input', () => localStorage.setItem(id, field.val()));
+    }
+
+    // ---------------------------------------------------------------------
+    // 4. Loading posts from e621
+    // ---------------------------------------------------------------------
+
+    // Builds the address for the next batch of posts.
+    function buildRequestUrl() {
+        const rating = showNsfw() ? 'rating:e' : 'rating:s';
+        const query = new URLSearchParams({
+            v2: 'true',              // use version 2 of e621's answer format
+            mode: 'extended',        // sort tags by category, so we can find the artist
+            tags: (rating + ' ' + searchTags).trim(),
+            limit: batchSize
+        });
+
+        // From the second batch on, continue where the last one ended:
+        // "b123" means posts before ID 123, "a123" means posts after it.
+        if (cursorId !== null) {
+            query.set('page', (newestFirst() ? 'b' : 'a') + cursorId);
+        }
+        return API_URL + '?' + query;
+    }
+
+    // Moves the paging position to the lowest (or highest) post ID seen so far.
+    function updateCursor(postId) {
+        if (cursorId === null) {
+            cursorId = postId;
+        } else if (newestFirst()) {
+            cursorId = Math.min(cursorId, postId);
+        } else {
+            cursorId = Math.max(cursorId, postId);
+        }
+    }
+
+    // Translates a post from e621's format into our own slide format.
+    // If e621 changes its format again, this is the main place to update.
+    function postToSlide(post) {
+        return {
+            url: post.files.original.url,   // empty if the post was deleted or is hidden
+            title: post.tags.artist.join(', '),
+            isNsfw: post.rating !== 's',
+            postLink: POST_URL + post.id
+        };
+    }
+
+    // Downloads one batch of posts and adds them to the slide show.
+    async function loadPosts() {
+        if (isLoading) {
+            return;                  // one request at a time is enough
+        }
+        isLoading = true;
+
+        try {
+            const response = await fetch(buildRequestUrl());
+            if (!response.ok) {
+                throw new Error('e621 answered with status ' + response.status);
+            }
+            const posts = await response.json();   // v2 answers with a plain list of posts
+            if (!Array.isArray(posts)) {
+                throw new Error('e621 answered in an unexpected format');
+            }
+
+            posts.forEach(function (post) {
+                updateCursor(post.id);
+                addSlide(postToSlide(post));
+            });
+
+            if (activeIndex === -1) {
+                showSlide(findSlide(-1, 1));       // very first slide
+            }
+            if (posts.length > 0 && isLastSlide()) {
+                // There is still nothing to show next, so get another batch.
+                setTimeout(loadPosts, RETRY_DELAY);
+            } else if (slides.length === 0) {
+                showMessage('No posts found');
+            }
+        } catch (error) {
+            console.error('Loading posts failed:', error);
+            showMessage('Could not load posts');
+        } finally {
+            isLoading = false;       // runs after success and after errors
+        }
+    }
+
+    // Shows a message in the title box, unless a slide is already visible.
+    function showMessage(text) {
+        if (activeIndex === -1) {
+            $('#navboxTitle').text(text);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 5. The list of slides
+    // ---------------------------------------------------------------------
+
+    // Returns the file ending of an address, e.g. "jpg".
+    function fileType(url) {
+        return url.split('.').pop().toLowerCase();
+    }
+
+    // Adds a slide to the list and creates its number button.
+    function addSlide(slide) {
+        if (!slide.url) {
+            return;
+        }
+        slide.isVideo = VIDEO_TYPES.includes(fileType(slide.url));
+        if (!slide.isVideo && !IMAGE_TYPES.includes(fileType(slide.url))) {
+            console.log('Skipped unsupported file:', slide.url);
+            return;
+        }
+
+        // Download images ahead of time so they appear without delay.
+        if (!slide.isVideo) {
+            new Image().src = slide.url;
+        }
+
+        const index = slides.length;
+        slides.push(slide);
+
+        slide.button = $('<a>')
+            .addClass('numberButton')
+            .toggleClass('over18', slide.isNsfw)
+            .attr('title', slide.title)
+            .text(index + 1)
+            .on('click', () => showSlide(index));
+        $('<li>').append(slide.button).appendTo('#allNumberButtons');
+    }
+
+    // Looks for a slide we may show, beginning next to "start".
+    // step is 1 to search forwards and -1 to search backwards.
+    // Returns -1 if there is none.
+    function findSlide(start, step) {
+        for (let i = start + step; i >= 0 && i < slides.length; i += step) {
+            if (showNsfw() || !slides[i].isNsfw) {
                 return i;
             }
         }
         return -1;
-    };
-}
-
-// IE doesn't have console.log and fails, wtf...
-// usage: log('inside coolFunc',this,arguments);
-// http://paulirish.com/2009/log-a-lightweight-wrapper-for-consolelog/
-window.log = function () {
-    log.history = log.history || []; // store logs to an array for reference
-    log.history.push(arguments);
-    if (this.console) {
-        console.log(Array.prototype.slice.call(arguments));
     }
-};
 
-$(function () {
+    function isLastSlide() {
+        return findSlide(activeIndex, 1) === -1;
+    }
 
-    $("#subredditUrl").text("Loading E621 Slideshow");
-    $("#navboxTitle").text("Loading E621 Slideshow");
-
-    //Get Query Variables From URL.
-
-    if(getQueryVariable("tags")== '' /*|| (typeof getQueryVariable("tags")) != "string"*/){
-			e621pTags = '';
-      console.log('You can search specific tags by specifying ?tags= in the URL e.g. /?tags=wolf&page=1&limit=10');
-		}else{
-			e621pTags = getQueryVariable("tags");
-		}
-
-		if(getQueryVariable("page")== 0 /*|| (typeof getQueryVariable("page")) != "number"*/){
-			e621pPageNumber = 1;
-      console.log('You can select a specific page for results by specifying ?page= in the URL e.g. /?tags=wolf&page=1&limit=10');
-		}else{
-			e621pPageNumber = getQueryVariable("page");
-		}
-
-    if(getQueryVariable("limit")== 0 /*|| ((typeof getQueryVariable("limit")) != "number")*/){
-			e621pLimit = 5;
-      console.log('You can specify images per load cycle by specifying ?limit= in the URL e.g. /?tags=wolf&page=1&limit=10');
-		}else{
-			e621pLimit = getQueryVariable("limit");
-		}
-
-    fadeoutWhenIdle = true;
-    var setupFadeoutOnIdle = function () {
-        $('.fadeOnIdle').fadeTo('fast', 0);
-        var navboxVisible = false;
-        var fadeoutTimer = null;
-        var fadeoutFunction = function () {
-            navboxVisible = false;
-            if (fadeoutWhenIdle) {
-                $('.fadeOnIdle').fadeTo('slow', 0);
-            }
-        };
-        $("body").mousemove(function () {
-            if (navboxVisible) {
-                clearTimeout(fadeoutTimer);
-                fadeoutTimer = setTimeout(fadeoutFunction, 2000);
-                return;
-            }
-            navboxVisible = true;
-            $('.fadeOnIdle').fadeTo('fast', 1);
-            fadeoutTimer = setTimeout(fadeoutFunction, 2000);
-        });
-    };
-    // this fadeout was really inconvenient on mobile phones
-    // and instead the minimize buttons should be used.
-    //setupFadeoutOnIdle();
-
-    var nextSlideTimeoutId = null;
-
-    var loadingNextImages = false;
+    // ---------------------------------------------------------------------
+    // 6. Showing slides
+    // ---------------------------------------------------------------------
 
     function nextSlide() {
-        if(!nsfw) {
-            for(var i = activeIndex + 1; i < ep.photos.length; i++) {
-                if (!ep.photos[i].over18) {
-                    return startAnimation(i);
-                }
-            }
+        let index = findSlide(activeIndex, 1);
+        if (index === -1 && !isLoading) {
+            index = findSlide(-1, 1);              // the end: back to the start
         }
-        if (isLastImage(activeIndex) && !loadingNextImages) {
-            // the only reason we got here and there aren't more pictures yet
-            // is because there are no more images to load, start over
-            return startAnimation(0);
-        }
-        startAnimation(activeIndex + 1);
-    }
-    function prevSlide() {
-        if(!nsfw) {
-            for(var i = activeIndex - 1; i > 0; i--) {
-                if (!ep.photos[i].over18) {
-                    return startAnimation(i);
-                }
-            }
-        }
-        startAnimation(activeIndex - 1);
+        showSlide(index);
     }
 
+    function previousSlide() {
+        showSlide(findSlide(activeIndex, -1));
+    }
 
-    var autoNextSlide = function () {
-        if (shouldAutoNextSlide) {
-            // startAnimation takes care of the setTimeout
-            nextSlide();
+    // Starts the countdown to the next slide from zero.
+    function restartTimer() {
+        clearTimeout(slideTimer);
+        const seconds = secondsPerSlide();
+        if (autoNext() && seconds > 0) {
+            slideTimer = setTimeout(nextSlide, seconds * 1000);
         }
+    }
+
+    // Displays the slide at the given position in the list.
+    function showSlide(index) {
+        restartTimer();
+
+        const slide = slides[index];
+        if (!slide || index === activeIndex || isAnimating) {
+            return;
+        }
+
+        updateInfo(slide);
+        crossfadeTo(slide);
+        activeIndex = index;
+
+        if (isLastSlide()) {
+            loadPosts();
+        }
+    }
+
+    // Updates the title, the links and the highlighted number button.
+    function updateInfo(slide) {
+        $('#navboxTitle').text(slide.title);
+        $('#navboxLink').attr({ href: slide.url, title: slide.title });
+        $('#navboxCommentsLink').attr('href', slide.postLink);
+
+        $('.numberButton.active').removeClass('active');
+        slide.button.addClass('active');
+    }
+
+    // Creates the element that fills the screen: a video or an image.
+    function createSlideElement(slide) {
+        const element = $('<div>');
+        if (slide.isVideo) {
+            $('<video autoplay controls>')
+                .attr('src', slide.url)
+                .css({ width: '100%', height: '100%' })
+                .on('ended', () => { if (autoNext()) { nextSlide(); } })
+                .appendTo(element);
+        } else {
+            // "contain" fits the whole image on screen without cropping it.
+            element.css('background', 'url("' + slide.url + '") center / contain no-repeat');
+        }
+        return element;
+    }
+
+    // Fades the new slide in while the old one fades out.
+    function crossfadeTo(slide) {
+        isAnimating = true;
+        const oldElement = $('#pictureSlider').children();
+
+        createSlideElement(slide)
+            .hide()
+            .prependTo('#pictureSlider')
+            .fadeIn(FADE_TIME);
+
+        oldElement.fadeOut(FADE_TIME, function () {
+            oldElement.remove();
+            isAnimating = false;
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // 7. Controls: buttons, keyboard and touch
+    // ---------------------------------------------------------------------
+
+    function toggleFullScreen() {
+        if (document.fullscreenElement) {
+            document.exitFullscreen();
+        } else {
+            document.documentElement.requestFullscreen();
+        }
+    }
+
+    // Slides a box out to the left until only its +/- button is visible,
+    // or brings it back.
+    function toggleBox() {
+        const button = $(this);      // "this" is the +/- button that was clicked
+        const isOpen = button.attr('data-openstate') === 'open';
+        const left = isOpen ? -button.position().left : 0;
+
+        button.parent().animate({ left: left });
+        button.text(isOpen ? '+' : '-');
+        button.attr('data-openstate', isOpen ? 'closed' : 'open');
+    }
+
+    function openInNewTab(linkSelector) {
+        window.open($(linkSelector).prop('href'), '_blank');
+    }
+
+    // Which key does what. Names are written in lower case.
+    const hotkeys = {
+        'a': () => $('#autoNextSlide').click(),
+        'c': () => $('#controlsDiv .collapser').click(),
+        't': () => $('#titleDiv .collapser').click(),
+        'f': toggleFullScreen,
+        'i': () => openInNewTab('#navboxLink'),
+        'r': () => openInNewTab('#navboxCommentsLink'),
+        ' ': nextSlide,
+        'arrowright': nextSlide,
+        'arrowdown': nextSlide,
+        'pagedown': nextSlide,
+        'arrowleft': previousSlide,
+        'arrowup': previousSlide,
+        'pageup': previousSlide
     };
 
-    function getQueryVariable(variable) {
-        const url = new URL(window.location)
-        const value = url.searchParams.get(variable)
-        return value || false
-     }
-
-    function open_in_background(selector){
-        // as per https://developer.mozilla.org/en-US/docs/Web/API/event.initMouseEvent
-        // works on latest chrome, safari and opera
-        var link = $(selector)[0];
-
-        // Simulating a ctrl key won't trigger a background tab on IE and Firefox ( https://bugzilla.mozilla.org/show_bug.cgi?id=812202 )
-        // so we need to open a new window
-        if ( navigator.userAgent.match(/msie/i) || navigator.userAgent.match(/trident/i)  || navigator.userAgent.match(/firefox/i) ){
-            window.open(link.href,'_blank');
-        } else {
-            var mev = document.createEvent("MouseEvents");
-            mev.initMouseEvent("click", true, true, window, 0, 0, 0, 0, 0, true, false, false, true, 0, null);
-            link.dispatchEvent(mev);
+    function handleKey(event) {
+        const isTyping = $(event.target).is('input[type=text]');
+        const action = hotkeys[(event.key || '').toLowerCase()];
+        // Leave browser shortcuts such as Ctrl+F alone.
+        if (action && !isTyping && !event.ctrlKey && !event.altKey && !event.metaKey) {
+            action();
         }
     }
 
-    $("#pictureSlider").touchwipe({
-        // wipeLeft means the user moved his finger from right to left.
-        wipeLeft: function () {
-            nextSlide();
-        },
-        wipeRight: function () {
-            prevSlide();
-        },
-        wipeUp: function () {
-            nextSlide();
-        },
-        wipeDown: function () {
-            prevSlide();
-        },
-        min_move_x: 20,
-        min_move_y: 20,
+    // ---------------------------------------------------------------------
+    // 8. Start
+    // ---------------------------------------------------------------------
+
+    ['nsfw', 'descending', 'autoNextSlide'].forEach(rememberCheckbox);
+    rememberText('timeToNextSlide');
+
+    // Apply changes to the timer settings right away.
+    $('#autoNextSlide').on('change', restartTimer);
+    $('#timeToNextSlide').on('input', restartTimer);
+
+    $('#nextButton').on('click', nextSlide);
+    $('#prevButton').on('click', previousSlide);
+    $('#fullScreenButton').on('click', toggleFullScreen);
+    $('.collapser').on('click', toggleBox);
+    document.addEventListener('keyup', handleKey);
+
+    // Swiping is provided by jquery.touchwipe.js
+    $('#pictureSlider').touchwipe({
+        wipeLeft: nextSlide,
+        wipeRight: previousSlide,
+        wipeUp: nextSlide,
+        wipeDown: previousSlide,
         preventDefaultEvents: false
     });
 
-    var OPENSTATE_ATTR = "data-openstate";
-    $('.collapser').click(function () {
-        var state = $(this).attr(OPENSTATE_ATTR);
-        if (state == "open") {
-            // close it
-            $(this).text("+");
-            // move to the left just enough so the collapser arrow is visible
-            var arrowLeftPoint = $(this).position().left;
-            $(this).parent().animate({
-                left: "-" + arrowLeftPoint + "px"
-            });
-            $(this).attr(OPENSTATE_ATTR, "closed");
-        } else {
-            // open it
-            $(this).text("-");
-            $(this).parent().animate({
-                left: "0px"
-            });
-            $(this).attr(OPENSTATE_ATTR, "open");
-        }
-    });
-
-    // maybe checkout http://engineeredweb.com/blog/09/12/preloading-images-jquery-and-javascript/ for implementing the old precache
-    var cache = [];
-    // Arguments are image paths relative to the current page.
-    var preLoadImages = function () {
-        var args_len = arguments.length;
-        for (var i = args_len; i--;) {
-            var cacheImage = document.createElement('img');
-            cacheImage.src = arguments[i];
-            cache.push(cacheImage);
-        }
-    };
-
-    var setCookie = function (c_name, value, exdays) {
-        var exdate = new Date();
-        exdate.setDate(exdate.getDate() + exdays);
-        var c_value = escape(value) + ((exdays === null) ? "" : "; expires=" + exdate.toUTCString());
-        document.cookie = c_name + "=" + c_value;
-    };
-
-    var getCookie = function (c_name) {
-        var i, x, y;
-        var cookiesArray = document.cookie.split(";");
-        for (i = 0; i < cookiesArray.length; i++) {
-            x = cookiesArray[i].substr(0, cookiesArray[i].indexOf("="));
-            y = cookiesArray[i].substr(cookiesArray[i].indexOf("=") + 1);
-            x = x.replace(/^\s+|\s+$/g, "");
-            if (x == c_name) {
-                return unescape(y);
-            }
-        }
-    };
-
-    var resetNextSlideTimer = function () {
-        clearTimeout(nextSlideTimeoutId);
-        nextSlideTimeoutId = setTimeout(autoNextSlide, timeToNextSlide);
-    };
-
-    shouldAutoNextSlideCookie = "shouldAutoNextSlideCookie";
-    var updateAutoNext = function () {
-        shouldAutoNextSlide = $("#autoNextSlide").is(':checked');
-        setCookie(shouldAutoNextSlideCookie, shouldAutoNextSlide, cookieDays);
-        resetNextSlideTimer();
-    };
-
-    var toggleFullScreen = function() {
-        var elem = document.getElementById('page');
-        if (document.fullscreenElement || // alternative standard method
-            document.mozFullScreenElement || document.webkitFullscreenElement || document.msFullscreenElement) { // current working methods
-            if (document.exitFullscreen) {
-                document.exitFullscreen();
-            } else if (document.msExitFullscreen) {
-                document.msExitFullscreen();
-            } else if (document.mozCancelFullScreen) {
-                document.mozCancelFullScreen();
-            } else if (document.webkitExitFullscreen) {
-                document.webkitExitFullscreen();
-            }
-        } else {
-            if (elem.requestFullscreen) {
-                elem.requestFullscreen();
-            } else if (elem.msRequestFullscreen) {
-                elem.msRequestFullscreen();
-            } else if (elem.mozRequestFullScreen) {
-                elem.mozRequestFullScreen();
-            } else if (elem.webkitRequestFullscreen) {
-                elem.webkitRequestFullscreen(Element.ALLOW_KEYBOARD_INPUT);
-            }
-        }
-    };
-
-    var nsfwCookie = "nsfwCookie";
-    var updateNsfw = function () {
-        nsfw = $("#nsfw").is(':checked');
-        setCookie(nsfwCookie, nsfw, cookieDays);
-    };
-
-    var orderCookie = "orderCookie";
-    var updateOrder = function () {
-        e621pDescending = $("#descending").is(':checked');
-        setCookie(orderCookie, e621pDescending, cookieDays);
-    };
-
-    var initState = function () {
-        var nsfwByCookie = getCookie(nsfwCookie);
-        if (nsfwByCookie == undefined) {
-            nsfw = true;
-        } else {
-            nsfw = (nsfwByCookie === "true");
-            $("#nsfw").prop("checked", nsfw);
-        }
-        $('#nsfw').change(updateNsfw);
-
-        var orderByCookie = getCookie(nsfwCookie);
-        if (orderByCookie == undefined) {
-            e621pDescending = true;
-        } else {
-            e621pDescending = (orderByCookie === "true");
-            $("#descending").prop("checked", e621pDescending);
-        }
-        $('#descending').change(updateOrder);
-
-
-        var autoByCookie = getCookie(shouldAutoNextSlideCookie);
-        if (autoByCookie == undefined) {
-            updateAutoNext();
-        } else {
-            shouldAutoNextSlide = (autoByCookie === "true");
-            $("#autoNextSlide").prop("checked", shouldAutoNextSlide);
-        }
-        $('#autoNextSlide').change(updateAutoNext);
-
-        var updateTimeToNextSlide = function () {
-            var val = $('#timeToNextSlide').val();
-            timeToNextSlide = parseFloat(val) * 1000;
-            setCookie(timeToNextSlideCookie, val, cookieDays);
-        };
-
-        var timeToNextSlideCookie = "timeToNextSlideCookie";
-        timeByCookie = getCookie(timeToNextSlideCookie);
-        if (timeByCookie == undefined) {
-            updateTimeToNextSlide();
-        } else {
-            timeToNextSlide = parseFloat(timeByCookie) * 1000;
-            $('#timeToNextSlide').val(timeByCookie);
-        }
-
-        $('#fullScreenButton').click(toggleFullScreen);
-
-        $('#timeToNextSlide').keyup(updateTimeToNextSlide);
-
-        $('#prevButton').click(prevSlide);
-        $('#nextButton').click(nextSlide);
-    };
-
-    var addNumberButton = function (numberButton) {
-        var navboxUls = $(".navbox ul");
-        var thisNavboxUl = navboxUls[navboxUls.length - 1];
-
-        var newListItem = $("<li />").appendTo(thisNavboxUl);
-        numberButton.appendTo(newListItem);
-
-        // so li's have a space between them and can word-wrap in the box
-        navboxUls.append(document.createTextNode(' '));
-    };
-
-    var addImageSlide = function (pic) {
-        /*
-        var pic = {
-            "title": title,
-            "url": url,
-            "commentsLink": commentsLink,
-            "over18": over18,
-            "isVideo": video
-        }
-        */
-        pic.isVideo = false;
-        if (pic.url.indexOf('gfycat.com') >= 0 | (pic.url.substr(pic.url.lastIndexOf('.')+1)) == "webm"){
-            pic.isVideo = true;
-            e621pSuccessImageNumber++;
-        } else if (isImageExtension(pic.url)) {
-            // simple image
-            e621pSuccessImageNumber++;
-        } else {
-            var betterUrl = tryConvertUrl(pic.url);
-            if(betterUrl !== '') {
-                pic.url = betterUrl;
-                e621pSuccessImageNumber++;
-            } else {
-                if (ep.debug) {
-                    reason = ('Picture isn\'t a usable format.');
-                    console.log('Failed: ' + pic.url + ' Reason: ' + reason);
-                    e621pFailedImageNumber++;
-                }
-                return;
-            }
-        }
-
-        ep.foundOneImage = true;
-
-        preLoadImages(pic.url);
-        ep.photos.push(pic);
-
-        var i = ep.photos.length - 1;
-        var numberButton = $("<a />").html(i + 1)
-            .data("index", i)
-            .attr("title", ep.photos[i].title)
-            .attr("id", "numberButton" + (i + 1));
-        if(pic.over18) {
-            numberButton.addClass("over18");
-        }
-        numberButton.click(function () {
-            showImage($(this));
-        });
-        numberButton.addClass("numberButton");
-        addNumberButton(numberButton);
-    };
-
-    var arrow = {
-        left: 37,
-        up: 38,
-        right: 39,
-        down: 40
-    };
-    var ONE_KEY = 49;
-    var NINE_KEY = 57;
-    var SPACE = 32;
-    var PAGEUP = 33;
-    var PAGEDOWN = 34;
-    var ENTER = 13;
-    var A_KEY = 65;
-    var C_KEY = 67;
-    var F_KEY = 70;
-    var I_KEY = 73;
-    var R_KEY = 82;
-    var T_KEY = 84;
-
-
-    // Register keyboard events on the whole document
-    $(document).keyup(function (e) {
-        if(e.ctrlKey) {
-            // ctrl key is pressed so we're most likely switching tabs or doing something
-            // unrelated to redditp UI
-            return;
-        }
-
-        //log(e.keyCode, e.which, e.charCode);
-
-        // 37 - left
-        // 38 - up
-        // 39 - right
-        // 40 - down
-        // More info: http://stackoverflow.com/questions/302122/jquery-event-keypress-which-key-was-pressed
-        // http://stackoverflow.com/questions/1402698/binding-arrow-keys-in-js-jquery
-        var code = (e.keyCode ? e.keyCode : e.which);
-
-        switch (code) {
-            case C_KEY:
-                $('#controlsDiv .collapser').click();
-                break;
-            case T_KEY:
-                $('#titleDiv .collapser').click();
-                break;
-            case A_KEY:
-                $("#autoNextSlide").prop("checked", !$("#autoNextSlide").is(':checked'));
-                updateAutoNext();
-                break;
-            case I_KEY:
-                open_in_background("#navboxLink");
-                break;
-            case R_KEY:
-                open_in_background("#navboxCommentsLink");
-                break;
-            case F_KEY:
-                toggleFullScreen();
-                break;
-            case PAGEUP:
-            case arrow.left:
-            case arrow.up:
-                return prevSlide();
-            case PAGEDOWN:
-            case arrow.right:
-            case arrow.down:
-            case SPACE:
-                return nextSlide();
-        }
-    });
-
-
-    //
-    // Shows an image and plays the animation
-    //
-    var showImage = function (docElem) {
-        // Retrieve the index we need to use
-        var imageIndex = docElem.data("index");
-
-        startAnimation(imageIndex);
-    };
-
-    var isLastImage = function(imageIndex) {
-        if(nsfw) {
-            if(imageIndex == ep.photos.length - 1) {
-                return true;
-            } else {
-                return false;
-            }
-        } else {
-            // look for remaining sfw images
-            for(var i = imageIndex + 1; i < ep.photos.length; i++) {
-                if(!ep.photos[i].over18) {
-                    return false;
-                }
-            }
-            return true;
-        }
-    };
-    //
-    // Starts the animation, based on the image index
-    //
-    // Variable to store if the animation is playing or not
-    var isAnimating = false;
-    var startAnimation = function (imageIndex) {
-        resetNextSlideTimer();
-
-        // If the same number has been chosen, or the index is outside the
-        // ep.photos range, or we're already animating, do nothing
-        if (activeIndex == imageIndex || imageIndex > ep.photos.length - 1 || imageIndex < 0 || isAnimating || ep.photos.length == 0) {
-            return;
-        }
-
-        isAnimating = true;
-        animateNavigationBox(imageIndex);
-        slideBackgroundPhoto(imageIndex);
-
-        // Set the active index to the used image index
-        activeIndex = imageIndex;
-
-        if (isLastImage(activeIndex) && ep.subredditUrl.indexOf('/imgur') != 0) {
-            // e621pPageNumber++;
-            getRedditImages();
-        }
-    };
-
-    var toggleNumberButton = function (imageIndex, turnOn) {
-        var numberButton = $('#numberButton' + (imageIndex + 1));
-        if (turnOn) {
-            numberButton.addClass('active');
-        } else {
-            numberButton.removeClass('active');
-        }
-    };
-
-    //
-    // Animate the navigation box
-    //
-    var animateNavigationBox = function (imageIndex) {
-        var photo = ep.photos[imageIndex];
-        var subreddit = '/r/' + photo.subreddit;
-
-        $('#navboxTitle').html(photo.title);
-        //$('#navboxSubreddit').attr('href', ep.redditBaseUrl + subreddit).html(subreddit);
-        $('#navboxLink').attr('href', photo.url).attr('title', photo.title);
-        $('#navboxCommentsLink').attr('href', photo.commentsLink).attr('title', "Comments on e621");
-
-        toggleNumberButton(activeIndex, false);
-        toggleNumberButton(imageIndex, true);
-    };
-
-    //
-    // Slides the background photos
-    //
-    var slideBackgroundPhoto = function (imageIndex) {
-
-        // Retrieve the accompanying photo based on the index
-        var photo = ep.photos[imageIndex];
-
-        // Create a new div and apply the CSS
-        var cssMap = Object();
-        cssMap['display'] = "none";
-        if(!photo.isVideo) {
-            cssMap['background-image'] = "url(" + photo.url + ")";
-            cssMap['background-repeat'] = "no-repeat";
-            cssMap['background-size'] = "contain";
-            cssMap['background-position'] = "center";
-        }
-
-        //var imgNode = $("<img />").attr("src", photo.image).css({opacity:"0", width: "100%", height:"100%"});
-        var divNode = $("<div />").css(cssMap).addClass("clouds");
-        if(photo.isVideo & photo.url.indexOf('gfycat.com') >= 0) {
-            clearTimeout(nextSlideTimeoutId);
-            var gfyid = photo.url.substr(1 + photo.url.lastIndexOf('/'));
-            if(gfyid.indexOf('#') != -1)
-                gfyid = gfyid.substr(0, gfyid.indexOf('#'));
-            divNode.html('<img class="gfyitem" data-id="'+gfyid+'" data-controls="false"/>');
-        }
-        if(photo.isVideo & photo.url.indexOf('gfycat.com') >= 0 | (photo.url.substr(photo.url.lastIndexOf('.')+1)) == "webm"){
-          //console.log("correct");
-          divNode.html('<video autoplay class="webm" width="100%" height="100%" onended="slideNext()" controls> <source src="'+photo.url+'"type="video/webm"></video>');
-        }
-
-        //imgNode.appendTo(divNode);
-        divNode.prependTo("#pictureSlider");
-
-        $("#pictureSlider div").fadeIn(animationSpeed);
-        if(photo.isVideo & photo.url.indexOf('gfycat.com') >= 0){
-          //console.log("giffy");
-            gfyCollection.init();
-            //ToDo: find a better solution!
-            $(divNode).bind("DOMNodeInserted", function(e) {
-                if(e.target.tagName.toLowerCase() == "video") {
-                    var vid = $('.gfyitem > div').width('100%').height('100%');
-                    vid.find('.gfyPreLoadCanvas').remove();
-                    var v = vid.find('video').width('100%').height('100%');
-                    vid.find('.gfyPreLoadCanvas').remove();
-                    if (shouldAutoNextSlide)
-                        v.removeAttr('loop');
-                    v[0].onended = function (e) {
-                        if (shouldAutoNextSlide){
-                          setTimeout(function(){nextSlide();},500);
-                        }
-
-                    };
-                }
-            });
-        }else{
-          $(divNode).bind("DOMNodeInserted", function(e) {
-               var vid = $('#pictureSlider > div > video');
-               var v = vid[0];
-               v[0].onended = function (e) {
-                 if (shouldAutoNextSlide)
-                     nextSlide();
-                   };
-               });
-        }
-
-        var oldDiv = $("#pictureSlider div:not(:first)");
-        oldDiv.fadeOut(animationSpeed, function () {
-            oldDiv.remove();
-            isAnimating = false;
-        });
-
-    };
-
-
-
-    var verifyNsfwMakesSense = function() {
-        // Cases when you forgot NSFW off but went to /r/nsfw
-        // can cause strange bugs, let's help the user when over 80% of the
-        // content is NSFW.
-        var nsfwImages = 0;
-        for(var i = 0; i < ep.photos.length; i++) {
-            if(ep.photos[i].over18) {
-                nsfwImages += 1;
-            }
-        }
-
-        if(0.8 < nsfwImages * 1.0 / ep.photos.length) {
-            nsfw = true;
-            $("#nsfw").prop("checked", nsfw);
-        }
-    };
-
-
-    var tryConvertUrl = function (url) {
-        if (url.indexOf('imgur.com') > 0 || url.indexOf('/gallery/') > 0) {
-            // special cases with imgur
-
-            if (url.indexOf('gifv') >= 0) {
-                if (url.indexOf('i.') === 0) {
-                    url = url.replace('imgur.com', 'i.imgur.com');
-                }
-                return url.replace('.gifv', '.gif');
-            }
-
-            if (url.indexOf('/a/') > 0 || url.indexOf('/gallery/') > 0) {
-                // albums aren't supported yet
-                //console.log('Unsupported gallery: ' + url);
-                return '';
-            }
-
-            // imgur is really nice and serves the image with whatever extension
-            // you give it. '.jpg' is arbitrary
-            // regexp removes /r/<sub>/ prefix if it exists
-            // E.g. http://imgur.com/r/aww/x9q6yW9
-            return url.replace(/r\/[^ \/]+\/(\w+)/, '$1') + '.jpg';
-        }
-
-        return '';
-    };
-    var goodExtensions = ['.jpg', '.jpeg', '.gif', '.bmp', '.png','.webm'];
-    var isImageExtension = function (url) {
-        var dotLocation = url.lastIndexOf('.');
-        if (dotLocation < 0) {
-            log("skipped no dot: " + url);
-            return false;
-        }
-        var extension = url.substring(dotLocation);
-
-        if (goodExtensions.indexOf(extension) >= 0) {
-            return true;
-        } else {
-            //log("skipped bad extension: " + url);
-            return false;
-        }
-    };
-
-    var decodeUrl = function (url) {
-        return decodeURIComponent(url.replace(/\+/g, " "));
-    };
-    ep.getRestOfUrl = function () {
-        // Separate to before the question mark and after
-        // Detect predefined reddit url paths. If you modify this be sure to fix
-        // .htaccess
-        // This is a good idea so we can give a quick 404 page when appropriate.
-
-        var regexS = "(/(?:(?:r/)|(?:imgur/a/)|(?:user/)|(?:domain/)|(?:search))[^&#?]*)[?]?(.*)";
-        var regex = new RegExp(regexS);
-        var results = regex.exec(window.location.href);
-        //log(results);
-        if (results === null) {
-            return ["", ""];
-        } else {
-            return [results[1], decodeUrl(results[2])];
-        }
-    };
-
-    var failCleanup = function() {
-        if (ep.photos.length > 0) {
-            // already loaded images, don't ruin the existing experience
-            return;
-        }
-
-        // remove "loading" title
-        $('#navboxTitle').text('');
-
-        // display alternate recommendations
-        $('#recommend').css({'display':'block'});
-    };
-
-    var getRedditImages = function () {
-        //if (noMoreToLoad){
-        //    log("No more images to load, will rotate to start.");
-        //    return;
-        //}
-
-        loadingNextImages = true;
-        e621pFailedImageNumber = 0;
-        e621pSuccessImageNumber = 0;
-
-        //Checks what the NSFW tag is and sets the image rating
-        if(nsfw){
-            e621pRating = "rating:e";
-            //Leaving out questionable from NSFW -- If Wanting questionable in NSFW uncomment line below
-            //rating = rating+"+rating:q";
-        }else{
-            e621pRating = "rating:s";
-            //Leading out questinable from SFW -- If Wanting questionable in SFW uncomment line below
-            //rating = rating+"+rating:q";
-        }
-
-        var jsonUrl = "https://e621.net/posts.json?tags="+e621pRating+"+"+e621pTags +"&limit="+ e621pLimit+(e621pAfterId != 0 ? `&page=${e621pDescending ? "b" : "a"}${e621pAfterId}` : "");
-        //console.log(jsonUrl);
-        //log(jsonUrl);
-        var failedAjax = function (data) {
-            alert("Failed ajax, maybe a bad url? Sorry about that :(");
-            failCleanup();
-        };
-        var handleData = function (data) {
-            //redditData = data //global for debugging data
-            // NOTE: if data.data.after is null then this causes us to start
-            // from the top on the next getRedditImages which is fine.
-            // after = "&after=" + data.data.after;
-
-            returnJson = data;
-
-            console.log(data)
-
-            if (returnJson.length === 0) {
-                alert("No data from this url :(");
-                return;
-            }
-
-            $.each(returnJson.posts, function (i, item) {
-                console.log(i, item)
-                if(item.rating == "e" | item.rating == "q"){
-                    isOver18 = true;
-                }else{
-                    isOver18 = false;
-                }
-
-                //Prime AfterID
-                if(e621pAfterId === 0) e621pAfterId = item.id
-
-                if(e621pDescending){
-                    if(item.id < e621pAfterId){
-                        e621pAfterId = item.id
-                    }
-                }else{
-                    if(item.id > e621pAfterId){
-                        e621pAfterId = item.id
-                    }
-                }
-                if(item.file.url == null){
-                    //Item has been deleted, continue.
-                    return
-                }
-                
-                addImageSlide({
-                    url: item.file.url,
-                    title: item.tags.artist,
-                    over18: isOver18,
-                    subreddit: "",
-                    commentsLink: "https://e621.net/post/show/" + item.id
-                });
-            });
-
-            verifyNsfwMakesSense();
-
-            if (!ep.foundOneImage) {
-                // Note: the jsonp url may seem malformed but jquery fixes it.
-                //log(jsonUrl);
-                alert("Sorry, no displayable images found in that url :(");
-                getRedditImages();
-                startAnimation(imageIndex + 1);
-            }
-
-            // show the first image
-            if (activeIndex == -1) {
-                startAnimation(0);
-            }
-
-            if (e621pFailedImageNumber + e621pSuccessImageNumber == e621pLimit) {
-                e621pPageNumber++;
-                if(isLastImage(activeIndex)){
-                  //Loads next API page if at end of list and starts navigation.
-                  getRedditImages();
-                }
-                return;
-            }else{
-                // console.log(e621pFailedImageNumber);
-                // console.log(e621pSuccessImageNumber);
-                // console.log(e621pLimit);
-                //alert("No more data from this URL :(")
-                return;
-            }
-
-            // If the total number of posts in the API are smaller than the total posts requested per page, not enough to fill page, hence no more pages.
-            if (returnJson.length < limit) {
-                log("No more pages to load from the API, reloading the start");
-
-                // Show the user we're starting from the top
-                var numberButton = $("<span />").addClass("numberButton").text("-");
-                addNumberButton(numberButton);
-            }
-            loadingNextImages = false;
-
-        };
-
-        // I still haven't been able to catch jsonp 404 events so the timeout
-        // is the current solution sadly.
-        $.ajax({
-            url: jsonUrl,
-            dataType: 'json',
-            success: handleData,
-            error: failedAjax,
-            404: failedAjax,
-            timeout: 5000
-        });
-    };
-
-    // var getImgurAlbum = function (url) {
-    //     var albumID = url.match(/.*\/(.+?$)/)[1];
-    //     var jsonUrl = 'https://api.imgur.com/3/album/' + albumID;
-    //     //log(jsonUrl);
-    //     var failedAjax = function (data) {
-    //         alert("Failed ajax, maybe a bad url? Sorry about that :(");
-    //         failCleanup();
-    //     };
-    //     var handleData = function (data) {
-    //
-    //         //console.log(data);
-    //
-    //         if (data.data.images.length === 0) {
-    //             alert("No data from this url :(");
-    //             return;
-    //         }
-    //
-    //         $.each(data.data.images, function (i, item) {
-    //             addImageSlide({
-    //                 url: item.link,
-    //                 title: item.title,
-    //                 over18: item.nsfw,
-    //                 commentsLink: ""
-    //             });
-    //         });
-    //
-    //         verifyNsfwMakesSense();
-    //
-    //         if (!ep.foundOneImage) {
-    //             log(jsonUrl);
-    //             alert("Sorry, no displayable images found in that url :(");
-    //         }
-    //
-    //         // show the first image
-    //         if (activeIndex == -1) {
-    //             startAnimation(0);
-    //         }
-    //
-    //         //log("No more pages to load from this subreddit, reloading the start");
-    //
-    //         // Show the user we're starting from the top
-    //         //var numberButton = $("<span />").addClass("numberButton").text("-");
-    //         //addNumberButton(numberButton);
-    //
-    //         loadingNextImages = false;
-    //     };
-    //
-    //     $.ajax({
-    //         url: jsonUrl,
-    //         dataType: 'json',
-    //         success: handleData,
-    //         error: failedAjax,
-    //         404: failedAjax,
-    //         timeout: 5000,
-    //         beforeSend : function(xhr) {
-    //             xhr.setRequestHeader('Authorization',
-    //                 'Client-ID ' + 'f2edd1ef8e66eaf');}
-    //     });
-    // };
-
-    var setupUrls = function() {
-        ep.urlData = ep.getRestOfUrl();
-        //log(ep.urlData)
-        ep.subredditUrl = ep.urlData[0];
-        getVars = ep.urlData[1];
-
-        if (getVars.length > 0) {
-            getVarsQuestionMark = "?" + getVars;
-        } else {
-            getVarsQuestionMark = "";
-        }
-
-        // // Remove .compact as it interferes with .json (we got "/r/all/.compact.json" which doesn't work).
-        // ep.subredditUrl = ep.subredditUrl.replace(/.compact/, "");
-        // // Consolidate double slashes to avoid r/all/.compact/ -> r/all//
-        // ep.subredditUrl = ep.subredditUrl.replace(/\/{2,}/, "/");
-        //
-        // var subredditName;
-        // if (ep.subredditUrl === "") {
-        //     ep.subredditUrl = "/";
-        //     subredditName = "reddit.com" + getVarsQuestionMark;
-        //     //var options = ["/r/aww/", "/r/earthporn/", "/r/foodporn", "/r/pics"];
-        //     //ep.subredditUrl = options[Math.floor(Math.random() * options.length)];
-        // } else {
-        //     subredditName = ep.subredditUrl + getVarsQuestionMark;
-        // }
-        //
-        //
-        // var visitSubredditUrl = ep.redditBaseUrl + ep.subredditUrl + getVarsQuestionMark;
-        //
-        // // truncate and display subreddit name in the control box
-        // var displayedSubredditName = subredditName;
-        // // empirically tested capsize, TODO: make css rules to verify this is enough.
-        // // it would make the "nsfw" checkbox be on its own line :(
-        // var capsize = 19;
-        // if(displayedSubredditName.length > capsize) {
-        //     displayedSubredditName = displayedSubredditName.substr(0,capsize) + "&hellip;";
-        // }
-        $('#subredditUrl').html("<a href=\' https://www.e621.net \'> E621.net</a>");
-
-        document.title = "e621p - " + (e621pTags ? e621pTags : "Latest");
-    };
-
-
-
-
-    ep.redditBaseUrl = "http://www.reddit.com";
-    if (location.protocol === 'https:') {
-        // page is secure
-        ep.redditBaseUrl = "https://www.reddit.com";
-        // TODO: try "//" instead of specifying the protocol
-    }
-
-    var getVars;
-    // var after = "";
-
-    initState();
-    setupUrls();
-
-    // if ever found even 1 image, don't show the error
-    ep.foundOneImage = false;
-
-    // if(ep.subredditUrl.indexOf('/imgur') == 0)
-    //     getImgurAlbum(ep.subredditUrl);
-    // else
-        getRedditImages();
-
-        window.slideNext = function(){
-            if(!nsfw) {
-                for(var i = activeIndex + 1; i < ep.photos.length; i++) {
-                    if (!ep.photos[i].over18) {
-                        return startAnimation(i);
-                    }
-                }
-            }
-            if (isLastImage(activeIndex) && !loadingNextImages) {
-                // the only reason we got here and there aren't more pictures yet
-                // is because there are no more images to load, start over
-                return startAnimation(0);
-            }
-            startAnimation(activeIndex + 1);
-        }
+    document.title = 'e6s - ' + (searchTags || 'Latest');
+    $('#subredditUrl').html('<a href="https://e621.net">e621.net</a>');
+    $('#navboxTitle').text('Loading...');
+
+    loadPosts();
 });
