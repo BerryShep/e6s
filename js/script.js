@@ -289,8 +289,30 @@ $(function () {
         clearTimeout(slideTimer);
         const seconds = secondsPerSlide();
         if (autoNext() && seconds > 0) {
-            slideTimer = setTimeout(nextSlide, seconds * 1000);
+            slideTimer = setTimeout(timeIsUp, seconds * 1000);
         }
+    }
+
+    // Runs when the countdown is over. Videos may finish first: they move on
+    // by themselves when they end (see createSlideElement).
+    function timeIsUp() {
+        if (isVideoUnfinished()) {
+            restartTimer();          // look again later, in case the video fails
+        } else {
+            nextSlide();
+        }
+    }
+
+    // True while a video is loading, playing or paused halfway.
+    // False if it ended, is broken, or never started because the browser
+    // blocked autoplay. Otherwise the show would get stuck on it.
+    function isVideoUnfinished() {
+        const video = $('#pictureSlider video').get(0);
+        if (!video || video.error || video.ended) {
+            return false;
+        }
+        const isLoaded = video.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA;
+        return !video.paused || video.currentTime > 0 || !isLoaded;
     }
 
     // Displays the slide at the given position in the list.
