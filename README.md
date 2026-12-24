@@ -1,9 +1,9 @@
 e6s
 =======
 
-A full screen E621 presentation or slide show.
+A full screen E6 presentation or slide show.
 
-http://silentdeath1.github.io/e621p/
+https://berryshep.github.io/e6s/
 
 Hotkeys
 -------
