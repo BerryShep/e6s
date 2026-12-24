@@ -50,7 +50,7 @@ $(function () {
     const slides = [];               // all slides loaded so far
     let activeIndex = -1;            // position of the visible slide, -1 = none yet
     let cursorId = null;             // lowest post ID so far (used for newest first)
-    let nextPage = {};               // next page number per rating (used for other sortings)
+    let nextPage = startPage;        // next page number (used for other sortings)
     let showNumber = 0;              // goes up by one whenever the show is restarted
     let isLoading = false;           // true while waiting for e621
     let isAnimating = false;         // true during a crossfade
@@ -98,18 +98,16 @@ $(function () {
     //    ignores the sorting when it is asked for posts before an ID.
     const usesPageNumbers = () => hasCustomOrder || !newestFirst();
 
-    const currentRating = () => showNsfw() ? 'rating:e' : 'rating:s';
-
     // Builds the address for the next batch of posts.
-    function buildRequestUrl(rating) {
-        const tags = [rating, searchTags];
+    function buildRequestUrl() {
+        const tags = [showNsfw() ? 'rating:e' : 'rating:s', searchTags];
         if (!hasCustomOrder && !newestFirst()) {
             tags.push('order:id');   // sorts by ID, so the oldest post comes first
         }
 
         let page = startPage;        // first batch: the page from the address bar
         if (usesPageNumbers()) {
-            page = nextPage[rating] || startPage;
+            page = nextPage;
         } else if (cursorId !== null) {
             page = 'b' + cursorId;
         }
@@ -124,12 +122,12 @@ $(function () {
     }
 
     // Remembers where the next batch has to continue.
-    function updatePosition(posts, rating) {
+    function updatePosition(posts) {
         if (posts.length === 0) {
             return;                  // the end was reached, so stay where we are
         }
         if (usesPageNumbers()) {
-            nextPage[rating] = (nextPage[rating] || startPage) + 1;
+            nextPage++;
         } else {
             const ids = posts.map(post => post.id);
             cursorId = Math.min(...ids);
@@ -154,12 +152,11 @@ $(function () {
         }
         isLoading = true;
 
-        // The settings may change while we wait, so note what we asked for.
-        const rating = currentRating();
+        // The show may be restarted while we wait, so note who is asking.
         const requestedBy = showNumber;
 
         try {
-            const response = await fetch(buildRequestUrl(rating));
+            const response = await fetch(buildRequestUrl());
             if (!response.ok) {
                 throw new Error('e621 answered with status ' + response.status);
             }
@@ -171,7 +168,7 @@ $(function () {
                 throw new Error('e621 answered in an unexpected format');
             }
 
-            updatePosition(posts, rating);
+            updatePosition(posts);
             posts.forEach(post => addSlide(postToSlide(post)));
 
             if (activeIndex === -1) {
@@ -196,13 +193,13 @@ $(function () {
         }
     }
 
-    // Forgets all slides and begins again, e.g. after the sorting was changed.
+    // Forgets all slides and begins again, e.g. after a setting was changed.
     function restartShow() {
         showNumber++;
         slides.length = 0;
         activeIndex = -1;
         cursorId = null;
-        nextPage = {};
+        nextPage = startPage;
         isLoading = false;
 
         $('#allNumberButtons').empty();
@@ -416,6 +413,15 @@ $(function () {
 
     ['nsfw', 'descending', 'autoNextSlide'].forEach(rememberCheckbox);
     rememberText('timeToNextSlide');
+
+    // Changing the NSFW setting starts the show again with the right posts.
+    $('#nsfw').on('change', function () {
+        restartShow();
+        if (!showNsfw()) {
+            // Hide the explicit slide now instead of waiting for the next one.
+            $('#pictureSlider').html('<div></div>');
+        }
+    });
 
     // Changing the sorting starts the show again in the new order.
     // If the search has its own sorting, the checkbox would do nothing.
