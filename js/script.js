@@ -31,10 +31,17 @@ $(function () {
     const IMAGE_TYPES = ['jpg', 'jpeg', 'png', 'gif', 'bmp'];
     const VIDEO_TYPES = ['webm'];
 
-    // Options from the address bar, e.g. index.html?tags=wolf&limit=10
+    // Options from the address bar, e.g. index.html?tags=wolf&page=3&limit=10
     const urlOptions = new URLSearchParams(window.location.search);
     const searchTags = urlOptions.get('tags') || '';
     const batchSize = urlOptions.get('limit') || DEFAULT_LIMIT;
+
+    // The page to start on. Anything that isn't a number from 1 upwards
+    // (missing, empty, 0, text) means page 1.
+    const startPage = Math.max(1, parseInt(urlOptions.get('page'), 10) || 1);
+
+    // True if the search brings its own sorting, e.g. ?tags=wolf+order:score
+    const hasCustomOrder = /(^|\s)order:/i.test(searchTags);
 
     // ---------------------------------------------------------------------
     // 2. State: everything that changes while the slide show runs
@@ -42,7 +49,9 @@ $(function () {
 
     const slides = [];               // all slides loaded so far
     let activeIndex = -1;            // position of the visible slide, -1 = none yet
-    let cursorId = null;             // post ID where the next batch continues
+    let cursorId = null;             // lowest post ID so far (used for newest first)
+    let nextPage = {};               // next page number per rating (used for other sortings)
+    let showNumber = 0;              // goes up by one whenever the show is restarted
     let isLoading = false;           // true while waiting for e621
     let isAnimating = false;         // true during a crossfade
     let slideTimer = null;           // the running auto-next timer
@@ -81,32 +90,49 @@ $(function () {
     // 4. Loading posts from e621
     // ---------------------------------------------------------------------
 
+    // e621 offers two ways to get the next batch, and we need both:
+    //
+    //  - Newest first: "page=b123" asks for posts before ID 123. Nothing is
+    //    repeated when new posts are uploaded while the show is running.
+    //  - Any other sorting: "page=2", "page=3" and so on, because e621
+    //    ignores the sorting when it is asked for posts before an ID.
+    const usesPageNumbers = () => hasCustomOrder || !newestFirst();
+
+    const currentRating = () => showNsfw() ? 'rating:e' : 'rating:s';
+
     // Builds the address for the next batch of posts.
-    function buildRequestUrl() {
-        const rating = showNsfw() ? 'rating:e' : 'rating:s';
-        const query = new URLSearchParams({
+    function buildRequestUrl(rating) {
+        const tags = [rating, searchTags];
+        if (!hasCustomOrder && !newestFirst()) {
+            tags.push('order:id');   // sorts by ID, so the oldest post comes first
+        }
+
+        let page = startPage;        // first batch: the page from the address bar
+        if (usesPageNumbers()) {
+            page = nextPage[rating] || startPage;
+        } else if (cursorId !== null) {
+            page = 'b' + cursorId;
+        }
+
+        return API_URL + '?' + new URLSearchParams({
             v2: 'true',              // use version 2 of e621's answer format
             mode: 'extended',        // sort tags by category, so we can find the artist
-            tags: (rating + ' ' + searchTags).trim(),
-            limit: batchSize
+            tags: tags.join(' ').trim(),
+            limit: batchSize,
+            page: page
         });
-
-        // From the second batch on, continue where the last one ended:
-        // "b123" means posts before ID 123, "a123" means posts after it.
-        if (cursorId !== null) {
-            query.set('page', (newestFirst() ? 'b' : 'a') + cursorId);
-        }
-        return API_URL + '?' + query;
     }
 
-    // Moves the paging position to the lowest (or highest) post ID seen so far.
-    function updateCursor(postId) {
-        if (cursorId === null) {
-            cursorId = postId;
-        } else if (newestFirst()) {
-            cursorId = Math.min(cursorId, postId);
+    // Remembers where the next batch has to continue.
+    function updatePosition(posts, rating) {
+        if (posts.length === 0) {
+            return;                  // the end was reached, so stay where we are
+        }
+        if (usesPageNumbers()) {
+            nextPage[rating] = (nextPage[rating] || startPage) + 1;
         } else {
-            cursorId = Math.max(cursorId, postId);
+            const ids = posts.map(post => post.id);
+            cursorId = Math.min(...ids);
         }
     }
 
@@ -128,20 +154,25 @@ $(function () {
         }
         isLoading = true;
 
+        // The settings may change while we wait, so note what we asked for.
+        const rating = currentRating();
+        const requestedBy = showNumber;
+
         try {
-            const response = await fetch(buildRequestUrl());
+            const response = await fetch(buildRequestUrl(rating));
             if (!response.ok) {
                 throw new Error('e621 answered with status ' + response.status);
             }
             const posts = await response.json();   // v2 answers with a plain list of posts
+            if (requestedBy !== showNumber) {
+                return;              // the show was restarted, this answer is outdated
+            }
             if (!Array.isArray(posts)) {
                 throw new Error('e621 answered in an unexpected format');
             }
 
-            posts.forEach(function (post) {
-                updateCursor(post.id);
-                addSlide(postToSlide(post));
-            });
+            updatePosition(posts, rating);
+            posts.forEach(post => addSlide(postToSlide(post)));
 
             if (activeIndex === -1) {
                 showSlide(findSlide(-1, 1));       // very first slide
@@ -154,10 +185,30 @@ $(function () {
             }
         } catch (error) {
             console.error('Loading posts failed:', error);
-            showMessage('Could not load posts');
+            if (requestedBy === showNumber) {
+                showMessage('Could not load posts');
+            }
         } finally {
-            isLoading = false;       // runs after success and after errors
+            // This part runs after success and after errors.
+            if (requestedBy === showNumber) {
+                isLoading = false;
+            }
         }
+    }
+
+    // Forgets all slides and begins again, e.g. after the sorting was changed.
+    function restartShow() {
+        showNumber++;
+        slides.length = 0;
+        activeIndex = -1;
+        cursorId = null;
+        nextPage = {};
+        isLoading = false;
+
+        $('#allNumberButtons').empty();
+        $('#pictureSlider').children().finish();   // end a running crossfade
+        showMessage('Loading...');
+        loadPosts();
     }
 
     // Shows a message in the title box, unless a slide is already visible.
@@ -365,6 +416,14 @@ $(function () {
 
     ['nsfw', 'descending', 'autoNextSlide'].forEach(rememberCheckbox);
     rememberText('timeToNextSlide');
+
+    // Changing the sorting starts the show again in the new order.
+    // If the search has its own sorting, the checkbox would do nothing.
+    $('#descending').on('change', restartShow);
+    if (hasCustomOrder) {
+        $('#descending').prop('disabled', true)
+            .attr('title', 'The search has its own sorting');
+    }
 
     // Apply changes to the timer settings right away.
     $('#autoNextSlide').on('change', restartTimer);
