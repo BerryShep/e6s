@@ -28,8 +28,8 @@ $(function () {
     const FADE_TIME = 1000;          // length of the crossfade, in milliseconds
     const RETRY_DELAY = 1000;        // pause before fetching again after an unusable batch
     const DEFAULT_LIMIT = 5;         // posts per batch if the URL has no ?limit=
-    const IMAGE_TYPES = ['jpg', 'jpeg', 'png', 'gif', 'bmp'];
-    const VIDEO_TYPES = ['webm'];
+    const IMAGE_TYPES = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'];
+    const VIDEO_TYPES = ['webm', 'mp4'];
 
     // Options from the address bar, e.g. index.html?tags=wolf&page=3&limit=10
     const urlOptions = new URLSearchParams(window.location.search);
